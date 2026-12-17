@@ -10,19 +10,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
-          
+
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-          
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
       - name: Make gradlew executable
         run: chmod +x gradlew
-          
+
       # ============================================================
       # FIXED: Process app name and icon - delete existing icons first
       # ============================================================
@@ -32,52 +34,52 @@ jobs:
           APP_NAME="${{ github.event.client_payload.appName }}"
           PACKAGE_NAME="${{ github.event.client_payload.packageName }}"
           ICON_BASE64="${{ github.event.client_payload.icon }}"
-          
+
           echo "📱 App Name: $APP_NAME"
           echo "📦 Package: $PACKAGE_NAME"
-          
+
           # Decode and apply icon if provided
           if [ -n "$ICON_BASE64" ] && [ "$ICON_BASE64" != "null" ] && [ "$ICON_BASE64" != "" ]; then
             echo "🎨 Applying custom icon..."
             # Remove data:image/png;base64, prefix if present
             ICON_DATA=$(echo "$ICON_BASE64" | sed 's/^data:image\/[^;]*;base64,//')
-            
+
             # DELETE existing icon files FIRST (prevent duplicates)
             echo "🗑️ Removing existing icons..."
             find app/src/main/res -name "ic_launcher.*" -type f -delete
             find app/src/main/res -name "ic_launcher_round.*" -type f -delete
-            
+
             # Create mipmap directories if they don't exist
             mkdir -p app/src/main/res/mipmap-hdpi
             mkdir -p app/src/main/res/mipmap-mdpi
             mkdir -p app/src/main/res/mipmap-xhdpi
             mkdir -p app/src/main/res/mipmap-xxhdpi
             mkdir -p app/src/main/res/mipmap-xxxhdpi
-            
+
             # Decode and save as launcher icon (regular)
             echo "$ICON_DATA" | base64 -d > app/src/main/res/mipmap-hdpi/ic_launcher.png
             echo "$ICON_DATA" | base64 -d > app/src/main/res/mipmap-mdpi/ic_launcher.png
             echo "$ICON_DATA" | base64 -d > app/src/main/res/mipmap-xhdpi/ic_launcher.png
             echo "$ICON_DATA" | base64 -d > app/src/main/res/mipmap-xxhdpi/ic_launcher.png
             echo "$ICON_DATA" | base64 -d > app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-            
+
             # Decode and save as round launcher icon (same icon, but needed for AndroidManifest)
             echo "$ICON_DATA" | base64 -d > app/src/main/res/mipmap-hdpi/ic_launcher_round.png
             echo "$ICON_DATA" | base64 -d > app/src/main/res/mipmap-mdpi/ic_launcher_round.png
             echo "$ICON_DATA" | base64 -d > app/src/main/res/mipmap-xhdpi/ic_launcher_round.png
             echo "$ICON_DATA" | base64 -d > app/src/main/res/mipmap-xxhdpi/ic_launcher_round.png
             echo "$ICON_DATA" | base64 -d > app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
-            
+
             # Also copy to drawable for round icon support
             mkdir -p app/src/main/res/drawable
             echo "$ICON_DATA" | base64 -d > app/src/main/res/drawable/ic_launcher.png
             echo "$ICON_DATA" | base64 -d > app/src/main/res/drawable/ic_launcher_round.png
-            
+
             echo "✅ Custom icon applied (both regular and round)"
           else
             echo "ℹ️ No custom icon provided, using default"
           fi
-          
+
           # Update app name in AndroidManifest.xml
           if [ -n "$APP_NAME" ] && [ "$APP_NAME" != "null" ] && [ "$APP_NAME" != "" ]; then
             echo "📱 Setting app name to: $APP_NAME"
@@ -91,46 +93,46 @@ jobs:
           else
             echo "ℹ️ No custom app name provided, using default"
           fi
-          
+
           # Update package name if provided (advanced)
           if [ -n "$PACKAGE_NAME" ] && [ "$PACKAGE_NAME" != "null" ] && [ "$PACKAGE_NAME" != "" ]; then
             echo "📦 Package name: $PACKAGE_NAME (Note: Full package rename requires additional steps)"
           fi
-          
+
       - name: Build with Gradle
         run: ./gradlew assembleRelease
-        
+
       - name: Find APK
         id: find-apk
         run: |
           APK_PATH=$(find app/build/outputs -name "*.apk" -type f | head -n 1)
           echo "Found APK: $APK_PATH"
           echo "apk_path=$APK_PATH" >> $GITHUB_OUTPUT
-          
+
       - name: Create debug keystore
         run: |
           keytool -genkey -v -keystore debug.keystore -alias debug \
             -keyalg RSA -keysize 2048 -validity 10000 \
             -storepass android -keypass android \
             -dname "CN=Debug, OU=Debug, O=Debug, L=Debug, ST=Debug, C=US"
-      
+
       - name: Sign APK with apksigner
         run: |
           # Find Android SDK build-tools
           APKSIGNER=$(find $ANDROID_HOME/build-tools -name "apksigner" -type f | head -n 1)
-          
+
           echo "Using apksigner: $APKSIGNER"
-          
+
           # Sign the APK
           $APKSIGNER sign --ks debug.keystore --ks-pass pass:android \
             --ks-key-alias debug --key-pass pass:android \
             "${{ steps.find-apk.outputs.apk_path }}"
-          
+
           # Verify signature
           $APKSIGNER verify "${{ steps.find-apk.outputs.apk_path }}"
-          
+
           echo "✅ APK signed successfully"
-          
+
       - name: Upload signed APK
         uses: actions/upload-artifact@v4
         with:
