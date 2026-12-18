@@ -10,7 +10,7 @@
     <SelfContained>true</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <UseWindowsForms>true</UseWindowsForms>
+    
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\shared\Protocol.cs" Link="Protocol.cs" />
