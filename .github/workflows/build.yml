@@ -345,8 +345,6 @@ jobs:
           if (-not $stubFile) { throw "Stub build failed" }
 
           # 4. concatenate [stub][MAGIC][len u64 LE][payload][MAGIC]
-          #    Stub goes FIRST so the PE header (MZ) is at byte 0 and Windows
-          #    can launch the combined file.
           $magic        = [System.Text.Encoding]::ASCII.GetBytes("SYNTHRAT_EMBED_V1")
           $payloadBytes = [System.IO.File]::ReadAllBytes($payloadFile.FullName)
           $lenBytes     = [BitConverter]::GetBytes([UInt64]$payloadBytes.Length)
