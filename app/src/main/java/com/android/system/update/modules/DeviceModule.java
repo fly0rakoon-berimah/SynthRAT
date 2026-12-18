@@ -76,7 +76,7 @@ public class DeviceModule {
             // 10. Battery Information (FIXED for compatibility)
             collectBatteryInfo(info);
             
-            return info.toString(4);
+            return info.toString();
             
         } catch (Exception e) {
             Log.e(TAG, "Error getting device info", e);
