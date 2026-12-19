@@ -357,7 +357,7 @@ namespace SynthRAT
                     sb.Append($"\"dns\":\"{Escape(dns)}\",");
                     sb.Append($"\"mac\":\"{Escape(macStr)}\",");
                     sb.Append($"\"speed_bps\":{speed},");
-                    sb.Append($"\"dhcp\":{(props.IsDhcpEnabled ? "true" : "false")}");
+                    sb.Append($"\"dhcp\":false");
                     sb.Append('}');
                 }
             }
