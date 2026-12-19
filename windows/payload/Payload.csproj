@@ -10,11 +10,11 @@
     <SelfContained>true</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <!-- Suppress CA1416 — payload only runs on Windows so platform guards aren't needed -->
     <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="System.Management" Version="8.0.0" />
+    <PackageReference Include="System.Diagnostics.EventLog" Version="8.0.0" />   <!-- ← ADD THIS -->
   </ItemGroup>
   <ItemGroup>
     <Compile Include="..\shared\Protocol.cs" Link="Protocol.cs" />
