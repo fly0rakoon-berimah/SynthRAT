@@ -1040,7 +1040,7 @@ namespace SynthRAT
             var results = new List<ManagementBaseObject>();
             try
             {
-                var options = new EnumerationOptions { Timeout = TimeSpan.FromSeconds(5) };
+                var options = new System.Management.EnumerationOptions { Timeout = TimeSpan.FromSeconds(5) };
                 using var searcher = scope == null
                     ? new ManagementObjectSearcher(query)
                     : new ManagementObjectSearcher(scope, query);
