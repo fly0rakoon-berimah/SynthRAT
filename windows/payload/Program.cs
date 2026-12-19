@@ -30,7 +30,6 @@ namespace SynthRAT.Payload
             }
             catch
             {
-                // Fallback — in-memory per-process ID
                 return Guid.NewGuid().ToString();
             }
         }
@@ -39,6 +38,11 @@ namespace SynthRAT.Payload
         {
             using var mutex = new Mutex(true, "Global\\SynthRAT_Payload", out bool isFirst);
             if (!isFirst) return 0;
+
+            // Start the live perf-counter sampler. Runs on a background thread
+            // and keeps CPU / RAM / disk / network metrics up to date for the
+            // `info` command to read from.
+            SynthRAT.SystemState.Instance.Start();
 
             var deviceId = GetOrCreateDeviceId();
             using var cts = new CancellationTokenSource();
