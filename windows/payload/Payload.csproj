@@ -12,6 +12,9 @@
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="System.Management" Version="8.0.0" />
+  </ItemGroup>
+  <ItemGroup>
     <Compile Include="..\shared\Protocol.cs" Link="Protocol.cs" />
   </ItemGroup>
 </Project>
