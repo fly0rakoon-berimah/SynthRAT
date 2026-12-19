@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 
 namespace SynthRAT
 {
@@ -42,6 +43,8 @@ namespace SynthRAT
         private static extern bool GlobalUnlock(IntPtr hMem);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr GlobalFree(IntPtr hMem);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFirmwareType(out int firmwareType);
 
         private const uint CF_UNICODETEXT = 13;
         private const uint GMEM_MOVEABLE = 0x0002;
@@ -143,21 +146,22 @@ namespace SynthRAT
             s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "\\n");
 
         // ═══════════════════════════════════════════════════════════════════
-        //  ENRICHED InfoJson — everything the Windows INFO tab needs
+        //  ENRICHED InfoJson — static + WMI data, no live perf counters
         // ═══════════════════════════════════════════════════════════════════
         private static string InfoJson()
         {
             var sb = new StringBuilder();
             sb.Append('{');
 
-            // ── Basic system ────────────────────────────────────────────
             var os = Environment.OSVersion;
+            var sysDrive = Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\";
             long totalRamBytes = 0;
             try { totalRamBytes = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes; } catch { }
             long uptimeSec = 0;
             try { uptimeSec = Environment.TickCount64 / 1000; } catch { }
             long nowEpoch = DateTimeOffset.Now.ToUnixTimeSeconds();
 
+            // ── Basic system ─────────────────────────────────────────────
             sb.Append("\"success\":true,");
             sb.Append($"\"platform\":\"windows\",");
             sb.Append($"\"hostname\":\"{Escape(Environment.MachineName)}\",");
@@ -193,12 +197,95 @@ namespace SynthRAT
             sb.Append($"\"command_line\":\"{Escape(Environment.CommandLine)}\"");
             sb.Append("},");
 
-            // ── CPUs via WMI ────────────────────────────────────────────
+            // ── System identity via WMI (UUID, vendor, edition, install) ─
+            try
+            {
+                using var cs = new ManagementObjectSearcher("SELECT UUID, Vendor, Name FROM Win32_ComputerSystemProduct");
+                foreach (var o in cs.Get())
+                {
+                    sb.Append($"\"system_uuid\":\"{Escape(SafeStr(o["UUID"]))}\",");
+                    sb.Append($"\"system_vendor\":\"{Escape(SafeStr(o["Vendor"]))}\",");
+                    sb.Append($"\"system_product_name\":\"{Escape(SafeStr(o["Name"]))}\",");
+                    break;
+                }
+            }
+            catch { }
+
+            try
+            {
+                using var os2 = new ManagementObjectSearcher("SELECT Caption, BuildNumber, InstallDate, RegisteredUser, SerialNumber FROM Win32_OperatingSystem");
+                foreach (var o in os2.Get())
+                {
+                    sb.Append($"\"windows_edition\":\"{Escape(SafeStr(o["Caption"]))}\",");
+                    sb.Append($"\"windows_build\":\"{Escape(SafeStr(o["BuildNumber"]))}\",");
+                    var installDate = SafeStr(o["InstallDate"]);
+                    var installDateHuman = "";
+                    try
+                    {
+                        if (installDate.Length >= 8)
+                            installDateHuman = $"{installDate.Substring(0, 4)}-{installDate.Substring(4, 2)}-{installDate.Substring(6, 2)}";
+                    }
+                    catch { }
+                    sb.Append($"\"windows_install_date\":\"{Escape(installDateHuman)}\",");
+                    sb.Append($"\"registered_user\":\"{Escape(SafeStr(o["RegisteredUser"]))}\",");
+                    sb.Append($"\"windows_serial\":\"{Escape(SafeStr(o["SerialNumber"]))}\",");
+                    break;
+                }
+            }
+            catch { }
+
+            // Activation
+            try
+            {
+                using var slp = new ManagementObjectSearcher(
+                    "SELECT Name, Description, LicenseStatus FROM SoftwareLicensingProduct WHERE PartialProductKey IS NOT NULL AND ApplicationId = '55c92734-d682-4d71-983e-d6ec3f16059f'");
+                bool first = true;
+                sb.Append("\"activation\":[");
+                foreach (var o in slp.Get())
+                {
+                    if (!first) sb.Append(',');
+                    first = false;
+                    int status = SafeInt(o["LicenseStatus"]);
+                    string statusStr = status switch
+                    {
+                        0 => "Unlicensed",
+                        1 => "Licensed",
+                        2 => "OOBGrace",
+                        3 => "OOTGrace",
+                        4 => "NonGenuineGrace",
+                        5 => "Notification",
+                        6 => "ExtendedGrace",
+                        _ => "Unknown"
+                    };
+                    sb.Append('{');
+                    sb.Append($"\"name\":\"{Escape(SafeStr(o["Name"]))}\",");
+                    sb.Append($"\"status_code\":{status},");
+                    sb.Append($"\"status\":\"{Escape(statusStr)}\"");
+                    sb.Append('}');
+                }
+                sb.Append("],");
+            }
+            catch { sb.Append("\"activation\":[],"); }
+
+            // Workgroup / domain
+            try
+            {
+                using var cs = new ManagementObjectSearcher("SELECT PartOfDomain, Domain, Workgroup FROM Win32_ComputerSystem");
+                foreach (var o in cs.Get())
+                {
+                    sb.Append($"\"part_of_domain\":{(SafeBool(o["PartOfDomain"]) ? "true" : "false")},");
+                    sb.Append($"\"workgroup\":\"{Escape(SafeStr(o["Workgroup"]))}\",");
+                    break;
+                }
+            }
+            catch { }
+
+            // ── CPUs ─────────────────────────────────────────────────────
             sb.Append("\"cpus\":[");
             try
             {
                 using var searcher = new ManagementObjectSearcher(
-                    "SELECT Name, Manufacturer, MaxClockSpeed, NumberOfCores, NumberOfLogicalProcessors, L2CacheSize, L3CacheSize, Architecture, SocketDesignation FROM Win32_Processor");
+                    "SELECT Name, Manufacturer, MaxClockSpeed, NumberOfCores, NumberOfLogicalProcessors, L2CacheSize, L3CacheSize, Architecture, SocketDesignation, CurrentClockSpeed, VirtualizationFirmwareEnabled, SecondLevelAddressTranslationExtensions FROM Win32_Processor");
                 bool first = true;
                 foreach (var cpu in searcher.Get())
                 {
@@ -208,24 +295,27 @@ namespace SynthRAT
                     sb.Append($"\"name\":\"{Escape(SafeStr(cpu["Name"]))}\",");
                     sb.Append($"\"manufacturer\":\"{Escape(SafeStr(cpu["Manufacturer"]))}\",");
                     sb.Append($"\"max_clock_mhz\":{SafeInt(cpu["MaxClockSpeed"])},");
+                    sb.Append($"\"current_clock_mhz\":{SafeInt(cpu["CurrentClockSpeed"])},");
                     sb.Append($"\"cores\":{SafeInt(cpu["NumberOfCores"])},");
                     sb.Append($"\"logical_processors\":{SafeInt(cpu["NumberOfLogicalProcessors"])},");
                     sb.Append($"\"l2_cache_kb\":{SafeInt(cpu["L2CacheSize"])},");
                     sb.Append($"\"l3_cache_kb\":{SafeInt(cpu["L3CacheSize"])},");
                     sb.Append($"\"architecture\":{SafeInt(cpu["Architecture"])},");
-                    sb.Append($"\"socket\":\"{Escape(SafeStr(cpu["SocketDesignation"]))}\"");
+                    sb.Append($"\"socket\":\"{Escape(SafeStr(cpu["SocketDesignation"]))}\",");
+                    sb.Append($"\"virtualization_enabled\":{(SafeBool(cpu["VirtualizationFirmwareEnabled"]) ? "true" : "false")},");
+                    sb.Append($"\"slat\":{(SafeBool(cpu["SecondLevelAddressTranslationExtensions"]) ? "true" : "false")}");
                     sb.Append('}');
                 }
             }
             catch { }
             sb.Append("],");
 
-            // ── RAM modules via WMI ─────────────────────────────────────
+            // ── RAM modules ──────────────────────────────────────────────
             sb.Append("\"memory_modules\":[");
             try
             {
                 using var searcher = new ManagementObjectSearcher(
-                    "SELECT Capacity, Speed, Manufacturer, PartNumber, DeviceLocator, MemoryType, FormFactor FROM Win32_PhysicalMemory");
+                    "SELECT Capacity, Speed, Manufacturer, PartNumber, SerialNumber, DeviceLocator, MemoryType, FormFactor, SMBIOSMemoryType FROM Win32_PhysicalMemory");
                 bool first = true;
                 foreach (var m in searcher.Get())
                 {
@@ -236,8 +326,10 @@ namespace SynthRAT
                     sb.Append($"\"speed_mhz\":{SafeInt(m["Speed"])},");
                     sb.Append($"\"manufacturer\":\"{Escape(SafeStr(m["Manufacturer"]))}\",");
                     sb.Append($"\"part_number\":\"{Escape(SafeStr(m["PartNumber"]).Trim())}\",");
+                    sb.Append($"\"serial\":\"{Escape(SafeStr(m["SerialNumber"]))}\",");
                     sb.Append($"\"slot\":\"{Escape(SafeStr(m["DeviceLocator"]))}\",");
                     sb.Append($"\"memory_type\":{SafeInt(m["MemoryType"])},");
+                    sb.Append($"\"smbios_memory_type\":{SafeInt(m["SMBIOSMemoryType"])},");
                     sb.Append($"\"form_factor\":{SafeInt(m["FormFactor"])}");
                     sb.Append('}');
                 }
@@ -245,7 +337,23 @@ namespace SynthRAT
             catch { }
             sb.Append("],");
 
-            // ── Disks via DriveInfo + Storage WMI ───────────────────────
+            // ── Page file ────────────────────────────────────────────────
+            sb.Append("\"page_file\":{");
+            try
+            {
+                using var s = new ManagementObjectSearcher("SELECT AllocatedBaseSize, CurrentUsage, PeakUsage FROM Win32_PageFileUsage");
+                foreach (var p in s.Get())
+                {
+                    sb.Append($"\"allocated_mb\":{SafeInt(p["AllocatedBaseSize"])},");
+                    sb.Append($"\"current_usage_mb\":{SafeInt(p["CurrentUsage"])},");
+                    sb.Append($"\"peak_usage_mb\":{SafeInt(p["PeakUsage"])}");
+                    break;
+                }
+            }
+            catch { }
+            sb.Append("},");
+
+            // ── Disks ────────────────────────────────────────────────────
             sb.Append("\"disks\":[");
             try
             {
@@ -259,12 +367,14 @@ namespace SynthRAT
                         first = false;
 
                         string diskType = "Unknown";
+                        string diskModel = "";
+                        string diskSerial = "";
                         try
                         {
-                            using var searcher2 = new ManagementObjectSearcher(
+                            using var s2 = new ManagementObjectSearcher(
                                 "root\\Microsoft\\Windows\\Storage",
-                                "SELECT FriendlyName, MediaType, BusType, Size FROM MSFT_PhysicalDisk");
-                            foreach (var pd in searcher2.Get())
+                                "SELECT FriendlyName, MediaType, BusType, SerialNumber FROM MSFT_PhysicalDisk");
+                            foreach (var pd in s2.Get())
                             {
                                 int mt = SafeInt(pd["MediaType"]);
                                 int bt = SafeInt(pd["BusType"]);
@@ -273,14 +383,10 @@ namespace SynthRAT
                                     3 => "HDD",
                                     4 => "SSD",
                                     5 => "SCM",
-                                    _ => bt switch
-                                    {
-                                        17 => "NVMe",
-                                        11 => "SATA",
-                                        8 => "USB",
-                                        _ => "Unknown"
-                                    }
+                                    _ => bt switch { 17 => "NVMe", 11 => "SATA", 8 => "USB", _ => "Unknown" }
                                 };
+                                diskModel = SafeStr(pd["FriendlyName"]);
+                                diskSerial = SafeStr(pd["SerialNumber"]);
                                 break;
                             }
                         }
@@ -292,6 +398,8 @@ namespace SynthRAT
                         sb.Append($"\"format\":\"{Escape(d.DriveFormat)}\",");
                         sb.Append($"\"type\":\"{Escape(d.DriveType.ToString())}\",");
                         sb.Append($"\"media_type\":\"{Escape(diskType)}\",");
+                        sb.Append($"\"model\":\"{Escape(diskModel)}\",");
+                        sb.Append($"\"serial\":\"{Escape(diskSerial)}\",");
                         sb.Append($"\"total_bytes\":{d.TotalSize},");
                         sb.Append($"\"free_bytes\":{d.AvailableFreeSpace},");
                         sb.Append($"\"used_bytes\":{d.TotalSize - d.AvailableFreeSpace},");
@@ -299,6 +407,29 @@ namespace SynthRAT
                         sb.Append('}');
                     }
                     catch { }
+                }
+            }
+            catch { }
+            sb.Append("],");
+
+            // ── Partitions ───────────────────────────────────────────────
+            sb.Append("\"partitions\":[");
+            try
+            {
+                using var s = new ManagementObjectSearcher("SELECT DeviceID, VolumeName, FileSystem, Size, FreeSpace, Bootable FROM Win32_LogicalDisk WHERE DriveType = 3");
+                bool first = true;
+                foreach (var p in s.Get())
+                {
+                    if (!first) sb.Append(',');
+                    first = false;
+                    sb.Append('{');
+                    sb.Append($"\"device_id\":\"{Escape(SafeStr(p["DeviceID"]))}\",");
+                    sb.Append($"\"volume_name\":\"{Escape(SafeStr(p["VolumeName"]))}\",");
+                    sb.Append($"\"file_system\":\"{Escape(SafeStr(p["FileSystem"]))}\",");
+                    sb.Append($"\"size\":{SafeLong(p["Size"])},");
+                    sb.Append($"\"free\":{SafeLong(p["FreeSpace"])},");
+                    sb.Append($"\"bootable\":{(SafeBool(p["Bootable"]) ? "true" : "false")}");
+                    sb.Append('}');
                 }
             }
             catch { }
@@ -316,14 +447,21 @@ namespace SynthRAT
                     first = false;
 
                     var props = ni.GetIPProperties();
-                    string ipv4 = "";
-                    string gateway = "";
-                    string dns = "";
+                    string ipv4 = "", ipv6 = "", gateway = "", subnet = "";
                     foreach (var ua in props.UnicastAddresses)
                     {
                         if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
                         {
                             ipv4 = ua.Address.ToString();
+                            subnet = ua.IPv4Mask?.ToString() ?? "";
+                            break;
+                        }
+                    }
+                    foreach (var ua in props.UnicastAddresses)
+                    {
+                        if (ua.Address.AddressFamily == AddressFamily.InterNetworkV6)
+                        {
+                            ipv6 = ua.Address.ToString();
                             break;
                         }
                     }
@@ -335,7 +473,7 @@ namespace SynthRAT
                             break;
                         }
                     }
-                    dns = string.Join(",", props.DnsAddresses
+                    var dns = string.Join(",", props.DnsAddresses
                         .Where(a => a.AddressFamily == AddressFamily.InterNetwork)
                         .Select(a => a.ToString()));
 
@@ -347,24 +485,61 @@ namespace SynthRAT
                     long speed = 0;
                     try { speed = ni.Speed; } catch { }
 
+                    bool dhcp = false;
+                    try { dhcp = props.GetIPv4Properties()?.IsDhcpEnabled ?? false; } catch { }
+
                     sb.Append('{');
                     sb.Append($"\"name\":\"{Escape(ni.Name)}\",");
                     sb.Append($"\"description\":\"{Escape(ni.Description)}\",");
                     sb.Append($"\"type\":\"{Escape(ni.NetworkInterfaceType.ToString())}\",");
                     sb.Append($"\"status\":\"{Escape(ni.OperationalStatus.ToString())}\",");
                     sb.Append($"\"ipv4\":\"{Escape(ipv4)}\",");
+                    sb.Append($"\"ipv6\":\"{Escape(ipv6)}\",");
+                    sb.Append($"\"subnet\":\"{Escape(subnet)}\",");
                     sb.Append($"\"gateway\":\"{Escape(gateway)}\",");
                     sb.Append($"\"dns\":\"{Escape(dns)}\",");
                     sb.Append($"\"mac\":\"{Escape(macStr)}\",");
                     sb.Append($"\"speed_bps\":{speed},");
-                    sb.Append($"\"dhcp\":false");
+                    sb.Append($"\"dhcp\":{(dhcp ? "true" : "false")}");
                     sb.Append('}');
                 }
             }
             catch { }
             sb.Append("],");
 
-            // ── BIOS ────────────────────────────────────────────────────
+            // ── WiFi SSID via netsh ──────────────────────────────────────
+            string wifiSsid = "";
+            string wifiSignal = "";
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "netsh",
+                    Arguments = "wlan show interfaces",
+                    RedirectStandardOutput = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                };
+                using var p = System.Diagnostics.Process.Start(psi);
+                if (p != null)
+                {
+                    var output = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(2000);
+                    foreach (var line in output.Split('\n'))
+                    {
+                        var trimmed = line.Trim();
+                        if (trimmed.StartsWith("SSID") && trimmed.Contains(":"))
+                            wifiSsid = trimmed.Substring(trimmed.IndexOf(':') + 1).Trim();
+                        if (trimmed.StartsWith("Signal") && trimmed.Contains(":"))
+                            wifiSignal = trimmed.Substring(trimmed.IndexOf(':') + 1).Trim();
+                    }
+                }
+            }
+            catch { }
+            sb.Append($"\"wifi_ssid\":\"{Escape(wifiSsid)}\",");
+            sb.Append($"\"wifi_signal\":\"{Escape(wifiSignal)}\",");
+
+            // ── BIOS ─────────────────────────────────────────────────────
             sb.Append("\"bios\":{");
             try
             {
@@ -383,7 +558,7 @@ namespace SynthRAT
             catch { }
             sb.Append("},");
 
-            // ── Motherboard ─────────────────────────────────────────────
+            // ── Motherboard ──────────────────────────────────────────────
             sb.Append("\"motherboard\":{");
             try
             {
@@ -401,12 +576,34 @@ namespace SynthRAT
             catch { }
             sb.Append("},");
 
-            // ── GPU ─────────────────────────────────────────────────────
+            // ── Boot mode / Secure Boot ──────────────────────────────────
+            string bootMode = "Unknown";
+            try
+            {
+                if (GetFirmwareType(out int fw))
+                {
+                    bootMode = fw switch { 1 => "BIOS", 2 => "UEFI", _ => "Unknown" };
+                }
+            }
+            catch { }
+            bool secureBoot = false;
+            try
+            {
+                using var key = Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Control\SecureBoot\State");
+                var val = key?.GetValue("UEFISecureBootEnabled");
+                secureBoot = val is int v && v == 1;
+            }
+            catch { }
+            sb.Append($"\"boot_mode\":\"{Escape(bootMode)}\",");
+            sb.Append($"\"secure_boot\":{(secureBoot ? "true" : "false")},");
+
+            // ── GPU ──────────────────────────────────────────────────────
             sb.Append("\"gpus\":[");
             try
             {
                 using var s = new ManagementObjectSearcher(
-                    "SELECT Name, AdapterRAM, DriverVersion, VideoProcessor FROM Win32_VideoController");
+                    "SELECT Name, AdapterRAM, DriverVersion, VideoProcessor, DriverDate FROM Win32_VideoController");
                 bool first = true;
                 foreach (var g in s.Get())
                 {
@@ -416,6 +613,7 @@ namespace SynthRAT
                     sb.Append($"\"name\":\"{Escape(SafeStr(g["Name"]))}\",");
                     sb.Append($"\"vram_bytes\":{SafeLong(g["AdapterRAM"])},");
                     sb.Append($"\"driver_version\":\"{Escape(SafeStr(g["DriverVersion"]))}\",");
+                    sb.Append($"\"driver_date\":\"{Escape(SafeStr(g["DriverDate"]))}\",");
                     sb.Append($"\"processor\":\"{Escape(SafeStr(g["VideoProcessor"]))}\"");
                     sb.Append('}');
                 }
@@ -423,29 +621,98 @@ namespace SynthRAT
             catch { }
             sb.Append("],");
 
-            // ── Processes ───────────────────────────────────────────────
-            int processCount = 0;
-            string topProcesses = "";
+            // ── Displays ─────────────────────────────────────────────────
+            sb.Append("\"displays\":[");
+            try
+            {
+                using var s = new ManagementObjectSearcher(
+                    "SELECT CurrentHorizontalResolution, CurrentVerticalResolution, CurrentRefreshRate, VideoModeDescription FROM Win32_VideoController");
+                bool first = true;
+                foreach (var d in s.Get())
+                {
+                    if (!first) sb.Append(',');
+                    first = false;
+                    sb.Append('{');
+                    sb.Append($"\"width\":{SafeInt(d["CurrentHorizontalResolution"])},");
+                    sb.Append($"\"height\":{SafeInt(d["CurrentVerticalResolution"])},");
+                    sb.Append($"\"refresh_hz\":{SafeInt(d["CurrentRefreshRate"])},");
+                    sb.Append($"\"mode\":\"{Escape(SafeStr(d["VideoModeDescription"]))}\"");
+                    sb.Append('}');
+                }
+            }
+            catch { }
+            sb.Append("],");
+
+            // ── Battery ──────────────────────────────────────────────────
+            sb.Append("\"battery\":");
+            try
+            {
+                using var s = new ManagementObjectSearcher(
+                    "SELECT Name, EstimatedChargeRemaining, BatteryStatus, EstimatedRunTime FROM Win32_Battery");
+                var b = s.Get().Cast<ManagementObject>().FirstOrDefault();
+                if (b != null)
+                {
+                    sb.Append('{');
+                    sb.Append("\"present\":true,");
+                    sb.Append($"\"name\":\"{Escape(SafeStr(b["Name"]))}\",");
+                    sb.Append($"\"charge_percent\":{SafeInt(b["EstimatedChargeRemaining"])},");
+                    sb.Append($"\"status_code\":{SafeInt(b["BatteryStatus"])},");
+                    sb.Append($"\"status\":\"{Escape(GetBatteryStatus(SafeInt(b["BatteryStatus"])))}\",");
+                    sb.Append($"\"estimated_minutes\":{SafeInt(b["EstimatedRunTime"])}");
+                    sb.Append('}');
+                }
+                else sb.Append("{\"present\":false}");
+            }
+            catch { sb.Append("{\"present\":false}"); }
+            sb.Append(",");
+
+            // ── Processes (top 15 by RAM) ────────────────────────────────
             try
             {
                 var procs = System.Diagnostics.Process.GetProcesses();
-                processCount = procs.Length;
                 var top = procs
                     .Where(p => { try { return p.WorkingSet64 > 0; } catch { return false; } })
                     .OrderByDescending(p => { try { return p.WorkingSet64; } catch { return 0; } })
-                    .Take(5)
+                    .Take(15)
                     .Select(p =>
                     {
-                        try { return $"{{\"name\":\"{Escape(p.ProcessName)}\",\"ram_bytes\":{p.WorkingSet64},\"pid\":{p.Id}}}"; }
-                        catch { return "{}"; }
-                    });
-                topProcesses = string.Join(",", top);
-            }
-            catch { }
-            sb.Append($"\"process_count\":{processCount},");
-            sb.Append($"\"top_processes\":[{topProcesses}],");
+                        try
+                        {
+                            return new
+                            {
+                                name = p.ProcessName,
+                                pid = p.Id,
+                                ram = p.WorkingSet64,
+                                path = TryGetPath(p),
+                                threads = p.Threads.Count
+                            };
+                        }
+                        catch { return null; }
+                    })
+                    .Where(x => x != null)
+                    .ToList();
 
-            // ── Services ────────────────────────────────────────────────
+                sb.Append($"\"process_count\":{procs.Length},");
+                sb.Append("\"top_processes\":[");
+                bool first = true;
+                foreach (var p in top)
+                {
+                    if (p == null) continue;
+                    if (!first) sb.Append(',');
+                    first = false;
+                    sb.Append('{');
+                    sb.Append($"\"name\":\"{Escape(p.name)}\",");
+                    sb.Append($"\"pid\":{p.pid},");
+                    sb.Append($"\"ram_bytes\":{p.ram},");
+                    sb.Append($"\"threads\":{p.threads},");
+                    sb.Append($"\"path\":\"{Escape(p.path)}\"");
+                    sb.Append('}');
+                }
+                sb.Append("],");
+            }
+            catch { sb.Append("\"process_count\":0,\"top_processes\":[],"); }
+
+            // ── Services ─────────────────────────────────────────────────
             int serviceTotal = 0, serviceRunning = 0;
             try
             {
@@ -459,45 +726,74 @@ namespace SynthRAT
             catch { }
             sb.Append($"\"services\":{{\"total\":{serviceTotal},\"running\":{serviceRunning}}},");
 
-            // ── Security ────────────────────────────────────────────────
+            // ── Security ─────────────────────────────────────────────────
             sb.Append("\"security\":{");
+            bool defenderRealtime = false;
+            bool firewallOn = false;
+            bool uacEnabled = false;
+            bool bitlockerEnabled = false;
+            int tpmVersion = 0;
             try
             {
-                bool defenderEnabled = false;
-                try
+                using var s = new ManagementObjectSearcher("root\\SecurityCenter2", "SELECT RealTimeProtectionEnabled FROM AntiVirusProduct");
+                foreach (var av in s.Get())
                 {
-                    using var s = new ManagementObjectSearcher(
-                        "root\\SecurityCenter2",
-                        "SELECT RealTimeProtectionEnabled FROM AntiVirusProduct");
-                    foreach (var av in s.Get())
-                    {
-                        if (SafeBool(av["RealTimeProtectionEnabled"])) defenderEnabled = true;
-                        break;
-                    }
+                    if (SafeBool(av["RealTimeProtectionEnabled"])) defenderRealtime = true;
+                    break;
                 }
-                catch { }
-
-                bool firewallOn = false;
-                try
-                {
-                    using var s = new ManagementObjectSearcher(
-                        "root\\SecurityCenter2",
-                        "SELECT FirewallEnabled FROM FirewallProduct");
-                    foreach (var fw in s.Get())
-                    {
-                        firewallOn = SafeBool(fw["FirewallEnabled"]);
-                        break;
-                    }
-                }
-                catch { }
-
-                sb.Append($"\"defender_realtime\":{(defenderEnabled ? "true" : "false")},");
-                sb.Append($"\"firewall_enabled\":{(firewallOn ? "true" : "false")}");
             }
             catch { }
+            try
+            {
+                using var s = new ManagementObjectSearcher("root\\SecurityCenter2", "SELECT FirewallEnabled FROM FirewallProduct");
+                foreach (var fw in s.Get())
+                {
+                    firewallOn = SafeBool(fw["FirewallEnabled"]);
+                    break;
+                }
+            }
+            catch { }
+            try
+            {
+                using var key = Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
+                var val = key?.GetValue("EnableLUA");
+                uacEnabled = val is int v && v == 1;
+            }
+            catch { }
+            try
+            {
+                using var s = new ManagementObjectSearcher("root\\CIMV2\\Security\\MicrosoftVolumeEncryption",
+                    "SELECT ProtectionStatus FROM Win32_EncryptableVolume");
+                foreach (var o in s.Get())
+                {
+                    if (SafeInt(o["ProtectionStatus"]) == 1) bitlockerEnabled = true;
+                    break;
+                }
+            }
+            catch { }
+            try
+            {
+                using var s = new ManagementObjectSearcher("root\\CIMV2\\Security\\MicrosoftTpm",
+                    "SELECT SpecVersion FROM Win32_Tpm");
+                foreach (var t in s.Get())
+                {
+                    var ver = SafeStr(t["SpecVersion"]);
+                    if (ver.StartsWith("2")) tpmVersion = 2;
+                    else if (ver.StartsWith("1")) tpmVersion = 1;
+                    break;
+                }
+            }
+            catch { }
+
+            sb.Append($"\"defender_realtime\":{(defenderRealtime ? "true" : "false")},");
+            sb.Append($"\"firewall_enabled\":{(firewallOn ? "true" : "false")},");
+            sb.Append($"\"uac_enabled\":{(uacEnabled ? "true" : "false")},");
+            sb.Append($"\"bitlocker_enabled\":{(bitlockerEnabled ? "true" : "false")},");
+            sb.Append($"\"tpm_version\":{tpmVersion}");
             sb.Append("},");
 
-            // ── Updates ─────────────────────────────────────────────────
+            // ── Updates ──────────────────────────────────────────────────
             sb.Append("\"updates\":{");
             try
             {
@@ -519,43 +815,212 @@ namespace SynthRAT
             catch { }
             sb.Append("},");
 
-            // ── Logged-in users ─────────────────────────────────────────
-            int loggedInUsers = 0;
+            // ── Local users ──────────────────────────────────────────────
+            sb.Append("\"users\":[");
             try
             {
                 using var s = new ManagementObjectSearcher(
-                    "SELECT Name, LogonId FROM Win32_LogonSession WHERE LogonType = 2 OR LogonType = 10 OR LogonType = 11 OR LogonType = 12");
-                foreach (var u in s.Get()) loggedInUsers++;
-            }
-            catch { }
-            sb.Append($"\"logged_in_users\":{loggedInUsers},");
-
-            // ── Printers / USB ──────────────────────────────────────────
-            int printerCount = 0, usbCount = 0;
-            try
-            {
-                using var s = new ManagementObjectSearcher("SELECT Name FROM Win32_Printer");
-                foreach (var p in s.Get()) printerCount++;
-            }
-            catch { }
-            try
-            {
-                using var s = new ManagementObjectSearcher("SELECT DeviceID FROM Win32_USBControllerDevice");
-                var seen = new HashSet<string>();
+                    "SELECT Name, FullName, Disabled, Lockout, LocalAccount FROM Win32_UserAccount WHERE LocalAccount = true");
+                bool first = true;
                 foreach (var u in s.Get())
                 {
-                    var dep = SafeStr(u["Dependent"]);
-                    if (!string.IsNullOrEmpty(dep)) seen.Add(dep);
+                    if (!first) sb.Append(',');
+                    first = false;
+                    sb.Append('{');
+                    sb.Append($"\"name\":\"{Escape(SafeStr(u["Name"]))}\",");
+                    sb.Append($"\"full_name\":\"{Escape(SafeStr(u["FullName"]))}\",");
+                    sb.Append($"\"disabled\":{(SafeBool(u["Disabled"]) ? "true" : "false")},");
+                    sb.Append($"\"locked\":{(SafeBool(u["Lockout"]) ? "true" : "false")}");
+                    sb.Append('}');
                 }
-                usbCount = seen.Count;
             }
             catch { }
-            sb.Append($"\"printer_count\":{printerCount},");
-            sb.Append($"\"usb_device_count\":{usbCount}");
+            sb.Append("],");
+
+            // ── Printers ─────────────────────────────────────────────────
+            sb.Append("\"printers\":[");
+            try
+            {
+                using var s = new ManagementObjectSearcher(
+                    "SELECT Name, DriverName, PortName, Default FROM Win32_Printer");
+                bool first = true;
+                foreach (var p in s.Get())
+                {
+                    if (!first) sb.Append(',');
+                    first = false;
+                    sb.Append('{');
+                    sb.Append($"\"name\":\"{Escape(SafeStr(p["Name"]))}\",");
+                    sb.Append($"\"driver\":\"{Escape(SafeStr(p["DriverName"]))}\",");
+                    sb.Append($"\"port\":\"{Escape(SafeStr(p["PortName"]))}\",");
+                    sb.Append($"\"default\":{(SafeBool(p["Default"]) ? "true" : "false")}");
+                    sb.Append('}');
+                }
+            }
+            catch { }
+            sb.Append("],");
+
+            // ── USB devices ──────────────────────────────────────────────
+            sb.Append("\"usb_devices\":[");
+            try
+            {
+                using var s = new ManagementObjectSearcher(
+                    "SELECT Name, Description, DeviceID FROM Win32_PnPEntity WHERE DeviceID LIKE 'USB%'");
+                var seen = new HashSet<string>();
+                bool first = true;
+                foreach (var u in s.Get())
+                {
+                    var name = SafeStr(u["Name"]);
+                    if (string.IsNullOrEmpty(name) || seen.Contains(name)) continue;
+                    seen.Add(name);
+                    if (seen.Count > 20) break;
+                    if (!first) sb.Append(',');
+                    first = false;
+                    sb.Append('{');
+                    sb.Append($"\"name\":\"{Escape(name)}\",");
+                    sb.Append($"\"description\":\"{Escape(SafeStr(u["Description"]))}\",");
+                    sb.Append($"\"device_id\":\"{Escape(SafeStr(u["DeviceID"]))}\"");
+                    sb.Append('}');
+                }
+            }
+            catch { }
+            sb.Append("],");
+
+            // ── Installed software (registry) ────────────────────────────
+            sb.Append("\"software\":[");
+            try
+            {
+                var entries = new List<(string name, string version, string publisher, string installDate)>();
+                void AddFromReg(string regPath)
+                {
+                    try
+                    {
+                        using var key = Registry.LocalMachine.OpenSubKey(regPath);
+                        if (key == null) return;
+                        foreach (var sub in key.GetSubKeyNames())
+                        {
+                            try
+                            {
+                                using var sk = key.OpenSubKey(sub);
+                                if (sk == null) continue;
+                                var name = SafeStr(sk.GetValue("DisplayName"));
+                                if (string.IsNullOrEmpty(name)) continue;
+                                entries.Add((
+                                    name,
+                                    SafeStr(sk.GetValue("DisplayVersion")),
+                                    SafeStr(sk.GetValue("Publisher")),
+                                    SafeStr(sk.GetValue("InstallDate"))
+                                ));
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                }
+                AddFromReg(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall");
+                AddFromReg(@"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall");
+
+                var distinct = entries
+                    .GroupBy(e => e.name)
+                    .Select(g => g.First())
+                    .OrderBy(e => e.name)
+                    .Take(50)
+                    .ToList();
+
+                bool first = true;
+                foreach (var e in distinct)
+                {
+                    if (!first) sb.Append(',');
+                    first = false;
+                    sb.Append('{');
+                    sb.Append($"\"name\":\"{Escape(e.name)}\",");
+                    sb.Append($"\"version\":\"{Escape(e.version)}\",");
+                    sb.Append($"\"publisher\":\"{Escape(e.publisher)}\",");
+                    sb.Append($"\"install_date\":\"{Escape(e.installDate)}\"");
+                    sb.Append('}');
+                }
+                sb.Append($"],\"software_count\":{entries.Count},");
+            }
+            catch { sb.Append("],\"software_count\":0,"); }
+
+            // ── Recent event log entries ─────────────────────────────────
+            sb.Append("\"events\":[");
+            try
+            {
+                var events = new List<(string log, string time, string level, string source, string message)>();
+                void ReadLog(string logName, int max)
+                {
+                    try
+                    {
+                        using var log = new System.Diagnostics.EventLog(logName);
+                        var entries = log.Entries.Cast<System.Diagnostics.EventLogEntry>()
+                            .OrderByDescending(e => e.TimeGenerated)
+                            .Take(max);
+                        foreach (var e in entries)
+                        {
+                            events.Add((
+                                logName,
+                                e.TimeGenerated.ToString("yyyy-MM-dd HH:mm"),
+                                e.EntryType.ToString(),
+                                e.Source,
+                                e.Message?.Length > 200 ? e.Message.Substring(0, 200) + "…" : e.Message ?? ""
+                            ));
+                        }
+                    }
+                    catch { }
+                }
+                ReadLog("System", 10);
+                ReadLog("Application", 10);
+
+                bool first = true;
+                foreach (var e in events)
+                {
+                    if (!first) sb.Append(',');
+                    first = false;
+                    sb.Append('{');
+                    sb.Append($"\"log\":\"{Escape(e.log)}\",");
+                    sb.Append($"\"time\":\"{Escape(e.time)}\",");
+                    sb.Append($"\"level\":\"{Escape(e.level)}\",");
+                    sb.Append($"\"source\":\"{Escape(e.source)}\",");
+                    sb.Append($"\"message\":\"{Escape(e.message)}\"");
+                    sb.Append('}');
+                }
+            }
+            catch { }
+            sb.Append("],");
+
+            // ── Agent metadata ───────────────────────────────────────────
+            sb.Append("\"agent\":{");
+            sb.Append("\"version\":\"1.0.0\",");
+            sb.Append($"\"collection_time\":{nowEpoch},");
+            sb.Append($"\"collection_time_human\":\"{Escape(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"))}\"");
+            sb.Append("}");
 
             sb.Append('}');
             return sb.ToString();
         }
+
+        // ── Helpers ─────────────────────────────────────────────────────
+        private static string TryGetPath(System.Diagnostics.Process p)
+        {
+            try { return p.MainModule?.FileName ?? ""; }
+            catch { return ""; }
+        }
+
+        private static string GetBatteryStatus(int code) => code switch
+        {
+            1 => "Discharging",
+            2 => "On AC",
+            3 => "Fully Charged",
+            4 => "Low",
+            5 => "Critical",
+            6 => "Charging",
+            7 => "Charging+High",
+            8 => "Charging+Low",
+            9 => "Charging+Critical",
+            10 => "Undefined",
+            11 => "Partially Charged",
+            _ => "Unknown"
+        };
 
         // ── WMI safe getters ────────────────────────────────────────────
         private static string SafeStr(object? o) => o?.ToString() ?? "";
