@@ -1,6 +1,8 @@
 // SynthRAT/windows/shared/Protocol.cs
 using System;
 using System.IO;
+using System.Linq;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -147,8 +149,105 @@ namespace SynthRAT
         private static string Escape(string s) =>
             s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "\\n");
 
-        private static string InfoJson() =>
-            $"{{\"success\":true,\"platform\":\"windows\",\"hostname\":\"{Escape(Environment.MachineName)}\",\"user\":\"{Escape(Environment.UserName)}\",\"os\":\"{Escape(Environment.OSVersion.ToString())}\",\"arch\":\"{Escape(RuntimeInformation.OSArchitecture.ToString())}\"}}";
+        // ═══════════════════════════════════════════════════════════════════
+        //  ENRICHED InfoJson — everything the Windows INFO tab needs
+        // ═══════════════════════════════════════════════════════════════════
+        private static string InfoJson()
+        {
+            try
+            {
+                var os = Environment.OSVersion;
+
+                // System drive info
+                var sysDrive = Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\";
+                DriveInfo? drive = null;
+                try { drive = new DriveInfo(sysDrive); } catch { }
+
+                // Physical RAM (total) — GC.GetGCMemoryInfo gives total available
+                // physical memory on .NET 5+
+                long totalRamBytes = 0;
+                try
+                {
+                    var mem = GC.GetGCMemoryInfo();
+                    totalRamBytes = mem.TotalAvailableMemoryBytes;
+                }
+                catch { }
+
+                // Uptime since boot
+                long uptimeSec = 0;
+                try { uptimeSec = Environment.TickCount64 / 1000; } catch { }
+
+                // Local IP — first up NIC with an IPv4 address
+                string localIp = "";
+                try
+                {
+                    foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                    {
+                        if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                        foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                        {
+                            if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                            {
+                                localIp = ua.Address.ToString();
+                                break;
+                            }
+                        }
+                        if (!string.IsNullOrEmpty(localIp)) break;
+                    }
+                }
+                catch { }
+
+                // MAC — first up NIC with a physical address
+                string mac = "";
+                try
+                {
+                    foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                    {
+                        if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                        var addr = ni.GetPhysicalAddress();
+                        if (addr != null && addr.GetAddressBytes().Length > 0)
+                        {
+                            mac = string.Join(":", addr.GetAddressBytes().Select(b => b.ToString("X2")));
+                            break;
+                        }
+                    }
+                }
+                catch { }
+
+                var sb = new StringBuilder();
+                sb.Append('{');
+                sb.Append("\"success\":true,");
+                sb.Append("\"platform\":\"windows\",");
+                sb.Append($"\"hostname\":\"{Escape(Environment.MachineName)}\",");
+                sb.Append($"\"user\":\"{Escape(Environment.UserName)}\",");
+                sb.Append($"\"domain\":\"{Escape(Environment.UserDomainName ?? "")}\",");
+                sb.Append($"\"os\":\"{Escape(os.VersionString)}\",");
+                sb.Append($"\"os_version\":\"{Escape(os.Version.ToString())}\",");
+                sb.Append($"\"os_platform\":\"{Escape(os.Platform.ToString())}\",");
+                sb.Append($"\"arch\":\"{Escape(RuntimeInformation.OSArchitecture.ToString())}\",");
+                sb.Append($"\"process_arch\":\"{Escape(RuntimeInformation.ProcessArchitecture.ToString())}\",");
+                sb.Append($"\"processor_count\":{Environment.ProcessorCount},");
+                sb.Append($"\"user_interactive\":{(Environment.UserInteractive ? "true" : "false")},");
+                sb.Append($"\"total_ram_bytes\":{totalRamBytes},");
+                sb.Append($"\"uptime_seconds\":{uptimeSec},");
+                sb.Append($"\"system_drive\":\"{Escape(sysDrive)}\",");
+                if (drive != null && drive.IsReady)
+                {
+                    sb.Append($"\"system_drive_total_bytes\":{drive.TotalSize},");
+                    sb.Append($"\"system_drive_free_bytes\":{drive.AvailableFreeSpace},");
+                    sb.Append($"\"system_drive_format\":\"{Escape(drive.DriveFormat)}\",");
+                    sb.Append($"\"system_drive_label\":\"{Escape(drive.VolumeLabel)}\",");
+                }
+                sb.Append($"\"local_ip\":\"{Escape(localIp)}\",");
+                sb.Append($"\"mac\":\"{Escape(mac)}\"");
+                sb.Append('}');
+                return sb.ToString();
+            }
+            catch (Exception e)
+            {
+                return $"{{\"success\":false,\"error\":\"{Escape(e.Message)}\"}}";
+            }
+        }
 
         private static string StorageInfoJson()
         {
